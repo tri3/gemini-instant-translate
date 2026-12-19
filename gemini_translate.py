@@ -144,7 +144,7 @@ def _fit_popup():
         _text_box.configure(height=lines)
         _popup.update_idletasks()
         width = 520
-        height = _popup.winfo_reqheight()
+        height = max(300, _popup.winfo_reqheight())  # base shape; only grows
         x = _popup.winfo_rootx()
         y = _popup.winfo_rooty()
         x, y = _clamp_to_virtual_screen(_popup, x - 12, y - 12, width, height)
