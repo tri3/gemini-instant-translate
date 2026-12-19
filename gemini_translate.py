@@ -90,7 +90,15 @@ def translate(text):
     )
     with urllib.request.urlopen(req, timeout=30) as r:
         data = json.load(r)
-    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason", "")
+        raise RuntimeError(f"翻訳結果が返りませんでした。{reason}".strip())
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(part.get("text", "") for part in parts).strip()
+    if not text:
+        raise RuntimeError("翻訳結果が空でした。")
+    return text
 
 
 
@@ -145,6 +153,13 @@ def _fit_popup():
         _popup.update_idletasks()
         width = 520
         height = max(300, _popup.winfo_reqheight())  # base shape; only grows
+        try:
+            import ctypes
+
+            vh = ctypes.windll.user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+            height = min(height, max(300, vh - 8))
+        except Exception:
+            pass
         x = _popup.winfo_rootx()
         y = _popup.winfo_rooty()
         x, y = _clamp_to_virtual_screen(_popup, x - 12, y - 12, width, height)
@@ -271,7 +286,13 @@ def _create_popup(root, original):
         pyperclip.copy(text)
         if copy_button is not None:
             copy_button.configure(text="コピーしました")
-            win.after(1200, lambda: copy_button.configure(text="訳文をコピー"))
+            def restore_label():
+                try:
+                    copy_button.configure(text="訳文をコピー")
+                except tk.TclError:
+                    pass
+
+            win.after(1200, restore_label)
 
     buttons = tk.Frame(win, bg=BG)
     buttons.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
@@ -353,7 +374,6 @@ def _hide_icon():
             pass
     _icon = None
     _icon_bounds = None
-_selection_hwnd = None
 
 
 def _capture_selection_and_translate():
@@ -554,16 +574,28 @@ def _ui_poll(root):
     root.after(50, _ui_poll, root)
 
 
+def _popup_from_clipboard(delay=0.0):
+    def worker():
+        if delay:
+            time.sleep(delay)
+        try:
+            text = pyperclip.paste().strip()
+        except Exception:
+            text = ""
+        if text:
+            request_popup(text)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def on_ctrl_c():
     global _last_ctrl_c
     now = time.time()
     if now - _last_ctrl_c < DOUBLE_PRESS_SECONDS:
         _last_ctrl_c = 0.0
         # Give Windows a moment to put the second copy on the clipboard.
-        time.sleep(0.15)
-        text = pyperclip.paste().strip()
-        if text:
-            request_popup(text)
+        # In a thread: sleeping here would stall modifier-key tracking.
+        _popup_from_clipboard(delay=0.15)
     else:
         _last_ctrl_c = now
 
@@ -608,9 +640,7 @@ def on_press(key):
             if now - _last_ctrl_c < 1.0:
                 return
             _last_ctrl_c = now
-            text = pyperclip.paste().strip()
-            if text:
-                request_popup(text)
+            _popup_from_clipboard()
         else:
             on_ctrl_c()
 
