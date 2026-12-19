@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Ctrl+C+C instant translate via Gemini API (Windows).
+
+Select text, press Ctrl+C twice quickly: the clipboard text is sent to
+Gemini and the translation appears in a small topmost popup.
+Japanese -> English, anything else -> Japanese.
+"""
+import json
+import os
+import queue
+import socket
+import sys
+import threading
+import traceback
+import time
+import tkinter as tk
+import urllib.error
+import urllib.request
+
+from pynput import keyboard, mouse
+import pyperclip
+
+# Dark theme palette
+BG = "#1e1e1e"
+PANEL = "#252526"
+FG = "#e6e6e6"
+MUTED = "#9d9d9d"
+BORDER = "#3f3f46"
+BUTTON_BG = "#333333"
+BUTTON_ACTIVE = "#454545"
+ACCENT = "#8ab4f8"
+
+def _load_api_key():
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    # For auto-start: keep the key in api_key.txt next to this script.
+    # The first non-empty, non-comment line is used.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "api_key.txt")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    return line
+    except OSError:
+        pass
+    return ""
+
+
+API_KEY = _load_api_key()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DOUBLE_PRESS_SECONDS = 0.6
+HOTKEY = os.environ.get("GEMINI_TRANSLATE_HOTKEY", "ctrl-c").lower()
+SELECTION_ICON = os.environ.get("GEMINI_TRANSLATE_SELECTION_ICON", "1") != "0"
+
+
+def _log_crash(exc_type, exc, tb):
+    """Append uncaught exceptions to gemini_translate.log next to the script."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemini_translate.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+            traceback.print_exception(exc_type, exc, tb, file=f)
+            f.write("\n")
+    except Exception:
+        pass
+
+
+sys.excepthook = _log_crash
+threading.excepthook = lambda args: _log_crash(args.exc_type, args.exc_value, args.exc_traceback)
+
+_ctrl_down = False
+_alt_down = False
+_shift_down = False
+_last_ctrl_c = 0.0
+_stop = threading.Event()
+
+
+def translate(text):
+    prompt = (
+        "Translate the following text into Japanese if it is not Japanese, "
+        "otherwise into English. Output only the translation.\n\n" + text
+    )
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": API_KEY},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+
+
+
+def _dark_title_bar(root):
+    """Ask Windows to draw the title bar dark (best effort)."""
+    try:
+        import ctypes
+
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        value = ctypes.c_int(1)
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 2004+ / 11)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 20, ctypes.byref(value), ctypes.sizeof(value)
+        )
+    except Exception:
+        pass
+
+
+
+def _clamp_to_virtual_screen(win, px, py, width, height, dx=12, dy=12):
+    """Place a window near the pointer, clamped to the whole virtual
+    desktop so it also works on secondary monitors."""
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        vx = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+        vy = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+        vw = user32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+        vh = user32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+    except Exception:
+        vx, vy = 0, 0
+        vw, vh = win.winfo_screenwidth(), win.winfo_screenheight()
+    x = min(px + dx, vx + vw - width - 4)
+    y = min(py + dy, vy + vh - height - 4)
+    return max(vx + 4, x), max(vy + 4, y)
+
+
+def _fit_popup():
+    """Grow/shrink popup height to fit the text; no scrollbar.
+    Width stays 520 (the base shape); only height follows line count."""
+    if _popup is None or _text_box is None:
+        return
+    try:
+        _popup.update_idletasks()
+        counted = _text_box.count("1.0", "end-1c", "displaylines")
+        lines = counted[0] if counted else 1
+        lines = max(2, min(lines, 40))
+        _text_box.configure(height=lines)
+        _popup.update_idletasks()
+        width = 520
+        height = _popup.winfo_reqheight()
+        x = _popup.winfo_rootx()
+        y = _popup.winfo_rooty()
+        x, y = _clamp_to_virtual_screen(_popup, x - 12, y - 12, width, height)
+        _popup.geometry(f"{width}x{height}{x:+d}{y:+d}")
+        _bounds[:] = [x, y, x + width, y + height]
+    except tk.TclError:
+        pass
+
+
+# --- Popup UI (single Tk root on the main thread) -------------------------
+# Creating a fresh Tk interpreter per popup in worker threads made Windows
+# show the busy (hourglass) cursor on consecutive translations. Instead the
+# main thread owns one hidden root; hotkey/translation threads talk to it
+# through a queue, and each popup is a Toplevel of that root.
+
+_ui_queue = queue.Queue()
+_popup = None          # current Toplevel or None
+_text_box = None
+_closed = threading.Event()
+_mouse_listener = None
+_esc_listener = None
+_bounds = [0, 0, 0, 0]
+_opened_at = 0.0
+_generation = 0        # ignore results from superseded requests
+_icon = None           # selection icon Toplevel or None
+_icon_bounds = None
+_selection_hwnd = None
+
+
+def request_popup(text):
+    _ui_queue.put(("show", text))
+
+
+def _close_popup():
+    global _popup, _text_box, _mouse_listener, _esc_listener
+    for listener in (_mouse_listener, _esc_listener):
+        if listener is not None:
+            listener.stop()
+    _mouse_listener = None
+    _esc_listener = None
+    if _popup is not None:
+        try:
+            _popup.destroy()
+        except tk.TclError:
+            pass
+    _popup = None
+    _text_box = None
+
+
+def _start_translation(original):
+    global _generation
+    _generation += 1
+    generation = _generation
+    if _text_box is not None:
+        _text_box.delete("1.0", "end")
+        _text_box.insert("1.0", "翻訳中…")
+        _fit_popup()
+
+    def worker():
+        try:
+            result = translate(original)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                payload = json.loads(e.read().decode("utf-8", "replace"))
+                error = payload.get("error", {})
+                detail = error.get("message") or error.get("status") or ""
+            except Exception:
+                pass
+            result = f"翻訳に失敗しました（HTTP {e.code}、モデル: {MODEL}）。"
+            if detail:
+                result += f"\n{detail}"
+            result += "\n無料枠の制限、APIキー、モデル名を確認してください。"
+        except Exception as e:  # network error, unexpected response, ...
+            result = f"翻訳に失敗しました。\n{e}"
+        _ui_queue.put(("result", generation, result))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _create_popup(root, original):
+    """Dark popup near the pointer; outside click / Esc dismisses it."""
+    global _popup, _text_box, _mouse_listener, _esc_listener, _opened_at
+    _closed.clear()
+    _opened_at = time.time()
+    win = tk.Toplevel(root)
+    _popup = win
+    win.title("Gemini翻訳")
+    win.attributes("-topmost", True)
+    win.configure(bg=BG, cursor="arrow")
+    width, height = 520, 300
+    px, py = win.winfo_pointerx(), win.winfo_pointery()
+    x, y = _clamp_to_virtual_screen(win, px, py, width, height)
+    win.geometry(f"{width}x{height}{x:+d}{y:+d}")
+    _dark_title_bar(win)
+    _bounds[:] = [x, y, x + width, y + height]
+
+    text_box = tk.Text(
+        win,
+        wrap="word",
+        font=("Yu Gothic UI", 11),
+        bg=PANEL,
+        fg=FG,
+        insertbackground=FG,
+        selectbackground="#264f78",
+        selectforeground="#ffffff",
+        relief="flat",
+        borderwidth=0,
+        highlightthickness=1,
+        highlightbackground=BORDER,
+        highlightcolor=BORDER,
+        padx=8,
+        pady=8,
+        cursor="arrow",
+    )
+    _text_box = text_box
+
+    copy_button = None
+
+    def copy_result():
+        text = text_box.get("1.0", "end").strip()
+        if not text or text == "翻訳中…":
+            return
+        pyperclip.copy(text)
+        if copy_button is not None:
+            copy_button.configure(text="コピーしました")
+            win.after(1200, lambda: copy_button.configure(text="訳文をコピー"))
+
+    buttons = tk.Frame(win, bg=BG)
+    buttons.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+    text_box.pack(fill="both", expand=True, padx=8, pady=8)
+    button_style = dict(
+        bg=BUTTON_BG,
+        fg=FG,
+        activebackground=BUTTON_ACTIVE,
+        activeforeground=FG,
+        relief="flat",
+        borderwidth=0,
+        padx=10,
+        pady=4,
+        font=("Yu Gothic UI", 10),
+        cursor="hand2",
+    )
+    copy_button = tk.Button(buttons, text="訳文をコピー", command=copy_result, **button_style)
+    copy_button.pack(side="left")
+    tk.Button(buttons, text="閉じる (Esc)", command=_close_popup, **button_style).pack(side="right")
+    win.bind("<Escape>", lambda _e: _close_popup())
+    win.protocol("WM_DELETE_WINDOW", _close_popup)
+
+    def check_focus():
+        try:
+            focused = win.focus_get()
+        except tk.TclError:
+            return
+        if focused is None or not str(focused).startswith(str(win)):
+            _close_popup()
+
+    win.bind("<FocusOut>", lambda _e: win.after(150, check_focus))
+
+    def refresh_bounds(_event=None):
+        _bounds[0] = win.winfo_rootx()
+        _bounds[1] = win.winfo_rooty()
+        _bounds[2] = _bounds[0] + win.winfo_width()
+        _bounds[3] = _bounds[1] + win.winfo_height()
+
+    win.bind("<Configure>", refresh_bounds)
+    win.after(50, refresh_bounds)
+
+    def on_click(cx, cy, _button, pressed):
+        if not pressed or _closed.is_set():
+            return
+        if time.time() - _opened_at < 0.3:
+            return
+        # Top margin covers the title bar so dragging it does not close.
+        if not (_bounds[0] - 4 <= cx <= _bounds[2] + 4 and _bounds[1] - 40 <= cy <= _bounds[3] + 4):
+            _closed.set()
+
+    _mouse_listener = mouse.Listener(on_click=on_click)
+    _mouse_listener.start()
+
+    def on_esc(key):
+        if key == keyboard.Key.esc:
+            _closed.set()
+
+    _esc_listener = keyboard.Listener(on_press=on_esc)
+    _esc_listener.start()
+
+    try:
+        win.lift()
+        win.focus_force()
+        text_box.focus_set()
+    except tk.TclError:
+        pass
+
+    if original is not None:
+        _start_translation(original)
+
+
+
+def _hide_icon():
+    global _icon, _icon_bounds
+    if _icon is not None:
+        try:
+            _icon.destroy()
+        except tk.TclError:
+            pass
+    _icon = None
+    _icon_bounds = None
+_selection_hwnd = None
+
+
+def _capture_selection_and_translate():
+    """Copy the current selection with a synthetic Ctrl+C and translate it.
+
+    Runs in a worker thread after the icon is hidden. Focus is explicitly
+    returned to the window that held the selection, because destroying
+    the icon does not reliably restore it. Previous clipboard is restored.
+    """
+    global _last_ctrl_c
+    try:
+        import ctypes
+
+        if _selection_hwnd:
+            ctypes.windll.user32.SetForegroundWindow(_selection_hwnd)
+    except Exception:
+        pass
+    time.sleep(0.05)
+    try:
+        previous = pyperclip.paste()
+    except Exception:
+        previous = ""
+    text = ""
+    for _attempt in range(2):
+        try:
+            pyperclip.copy("")  # sentinel: tells us whether the copy worked
+        except Exception:
+            pass
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            user32.keybd_event(0x11, 0, 0, 0)        # Ctrl down
+            user32.keybd_event(0x43, 0, 0, 0)        # C down
+            user32.keybd_event(0x43, 0, 2, 0)        # C up
+            user32.keybd_event(0x11, 0, 2, 0)        # Ctrl up
+        except Exception:
+            controller = keyboard.Controller()
+            with controller.pressed(keyboard.Key.ctrl):
+                controller.press("c")
+                controller.release("c")
+        _last_ctrl_c = 0.0  # synthetic Ctrl+C must not pair with a real one
+        # Poll the clipboard instead of a fixed wait: usually ready in
+        # a few tens of milliseconds.
+        deadline = time.time() + 0.6
+        while time.time() < deadline:
+            try:
+                text = pyperclip.paste().strip()
+            except Exception:
+                text = ""
+            if text:
+                break
+            time.sleep(0.03)
+        if text:
+            break
+    try:
+        pyperclip.copy(previous)
+    except Exception:
+        pass
+    if text:
+        request_popup(text)
+    else:
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemini_translate.log")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " selection capture failed\n")
+        except Exception:
+            pass
+
+
+def _create_icon(root, px, py):
+    """Small DeepL-like button shown after text is selected by dragging."""
+    global _icon, _icon_bounds, _selection_hwnd
+    _hide_icon()
+    try:
+        import ctypes
+
+        _selection_hwnd = ctypes.windll.user32.GetForegroundWindow()
+    except Exception:
+        _selection_hwnd = None
+    if _popup is not None:
+        return
+    win = tk.Toplevel(root)
+    _icon = win
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.configure(bg=BORDER)
+    width, height = 76, 30
+    x, y = _clamp_to_virtual_screen(win, px, py, width, height, dx=10, dy=14)
+    win.geometry(f"{width}x{height}{x:+d}{y:+d}")
+    _icon_bounds = [x, y, x + width, y + height]
+    # Non-activating window: clicking the button must not steal focus
+    # from the app holding the selection, or the copy will miss.
+    try:
+        import ctypes
+
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        GWL_EXSTYLE = -20
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        style = ctypes.windll.user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        ctypes.windll.user32.SetWindowLongPtrW(
+            hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        )
+    except Exception:
+        pass
+
+    def on_icon_click():
+        _hide_icon()
+        threading.Thread(target=_capture_selection_and_translate, daemon=True).start()
+
+    tk.Button(
+        win,
+        text="G 翻訳",
+        command=on_icon_click,
+        bg=PANEL,
+        fg=FG,
+        activebackground=BUTTON_ACTIVE,
+        activeforeground=FG,
+        relief="flat",
+        borderwidth=0,
+        font=("Yu Gothic UI", 10, "bold"),
+        cursor="hand2",
+    ).pack(fill="both", expand=True, padx=1, pady=1)
+    win.after(3500, lambda: _hide_icon() if _icon is win else None)
+
+
+# Global mouse watcher for selection gestures (drag / double-click).
+_press_pos = None
+_press_time = 0.0
+_last_click = (0.0, 0, 0)
+
+
+def _on_global_click(cx, cy, button, pressed):
+    global _press_pos, _press_time, _last_click
+    if button != mouse.Button.left:
+        return
+    if pressed:
+        _press_pos = (cx, cy)
+        _press_time = time.time()
+        if _icon_bounds and not (
+            _icon_bounds[0] <= cx <= _icon_bounds[2]
+            and _icon_bounds[1] <= cy <= _icon_bounds[3]
+        ):
+            _ui_queue.put(("icon_hide",))
+        return
+    if _press_pos is None or _popup is not None:
+        _press_pos = None
+        return
+    dx = cx - _press_pos[0]
+    dy = cy - _press_pos[1]
+    duration = time.time() - _press_time
+    _press_pos = None
+    if (dx * dx + dy * dy) ** 0.5 >= 15 and 0.12 <= duration <= 10:
+        _ui_queue.put(("icon", cx, cy))  # drag selection
+        return
+    now = time.time()
+    last_time, last_x, last_y = _last_click
+    _last_click = (now, cx, cy)
+    if now - last_time < 0.45 and abs(cx - last_x) < 8 and abs(cy - last_y) < 8:
+        _ui_queue.put(("icon", cx, cy))  # double-click word selection
+
+
+
+
+def _ui_poll(root):
+    if _stop.is_set():
+        _close_popup()
+        root.destroy()
+        return
+    try:
+        while True:
+            message = _ui_queue.get_nowait()
+            if message[0] == "show":
+                if _popup is None:
+                    _create_popup(root, message[1])
+                else:
+                    # Consecutive translation: reuse the open popup.
+                    _closed.clear()
+                    _start_translation(message[1])
+            elif message[0] == "icon":
+                _create_icon(root, message[1], message[2])
+            elif message[0] == "icon_hide":
+                _hide_icon()
+            elif message[0] == "result":
+                _, generation, result = message
+                if generation == _generation and _text_box is not None:
+                    _text_box.delete("1.0", "end")
+                    _text_box.insert("1.0", result)
+                    _fit_popup()
+    except queue.Empty:
+        pass
+    except Exception:
+        _log_crash(*sys.exc_info())
+    if _popup is not None and _closed.is_set():
+        _close_popup()
+    root.after(50, _ui_poll, root)
+
+
+def on_ctrl_c():
+    global _last_ctrl_c
+    now = time.time()
+    if now - _last_ctrl_c < DOUBLE_PRESS_SECONDS:
+        _last_ctrl_c = 0.0
+        # Give Windows a moment to put the second copy on the clipboard.
+        time.sleep(0.15)
+        text = pyperclip.paste().strip()
+        if text:
+            request_popup(text)
+    else:
+        _last_ctrl_c = now
+
+
+def on_press(key):
+    global _ctrl_down, _alt_down, _shift_down
+    if key == keyboard.Key.esc:
+        _ui_queue.put(("icon_hide",))
+        return
+    if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
+        _ctrl_down = True
+        return
+    if key in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr):
+        _alt_down = True
+        return
+    if key in (keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r):
+        _shift_down = True
+        return
+    if not _ctrl_down:
+        return
+    # Global exit shortcut, useful when console Ctrl+C is not delivered.
+    char = getattr(key, "char", None)
+    vk = getattr(key, "vk", None)
+    if _shift_down and ((char and char.lower() in ("q", "\x11")) or vk == 0x51):  # VK_Q
+        _stop.set()
+        return False
+    # DeepL also uses Ctrl+C+C. Set GEMINI_TRANSLATE_HOTKEY=ctrl-alt-c
+    # to trigger with Ctrl+Alt+C and keep both apps enabled.
+    if HOTKEY == "ctrl-alt-c" and not _alt_down:
+        return
+    if HOTKEY != "ctrl-alt-c" and _alt_down:
+        return
+    # With Ctrl held, pynput reports 'c' on some layouts and '\x03' on others.
+    char = getattr(key, "char", None)
+    vk = getattr(key, "vk", None)
+    if (char and char.lower() in ("c", "\x03")) or vk == 0x43:  # VK_C
+        if HOTKEY == "ctrl-alt-c":
+            # Ctrl+Alt+C does not copy in most apps, so this is a single
+            # trigger pressed after an ordinary Ctrl+C copy.
+            global _last_ctrl_c
+            now = time.time()
+            if now - _last_ctrl_c < 1.0:
+                return
+            _last_ctrl_c = now
+            text = pyperclip.paste().strip()
+            if text:
+                request_popup(text)
+        else:
+            on_ctrl_c()
+
+
+def on_release(key):
+    global _ctrl_down, _alt_down, _shift_down
+    if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
+        _ctrl_down = False
+    if key in (keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt_gr):
+        _alt_down = False
+    if key in (keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r):
+        _shift_down = False
+
+
+_instance_lock = None
+
+
+def _acquire_single_instance():
+    """Bind a localhost port so a second copy exits instead of double-firing."""
+    global _instance_lock
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 49321))
+        sock.listen(1)
+    except OSError:
+        sock.close()
+        return False
+    _instance_lock = sock
+    return True
+
+
+if __name__ == "__main__":
+    if not _acquire_single_instance():
+        raise SystemExit("Gemini即訳は既に起動しています。")
+    if not API_KEY:
+        raise SystemExit("GEMINI_API_KEY環境変数か、同じフォルダのapi_key.txtにAPIキーを設定してください。")
+    usage = "Ctrl+Cでコピー後、Ctrl+Alt+Cを1回" if HOTKEY == "ctrl-alt-c" else "Ctrl+Cを2回"
+    print(f"Gemini即訳: テキストを選択して {usage} 押してください。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener.start()
+    selection_listener = None
+    if SELECTION_ICON:
+        selection_listener = mouse.Listener(on_click=_on_global_click)
+        selection_listener.start()
+    root = tk.Tk()
+    root.withdraw()  # hidden root; popups are Toplevels of this
+    root.after(50, _ui_poll, root)
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        listener.stop()
+        if selection_listener is not None:
+            selection_listener.stop()
+    print("Gemini即訳を終了しました。")
