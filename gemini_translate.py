@@ -503,6 +503,62 @@ def _create_icon(root, px, py):
 
 
 # Global mouse watcher for selection gestures (drag / double-click).
+_SHELL_CLASSES = {
+    "Shell_TrayWnd",            # taskbar (primary)
+    "Shell_SecondaryTrayWnd",   # taskbar (other monitors)
+    "Progman",                  # desktop
+    "WorkerW",                  # desktop / wallpaper host
+    "SHELLDLL_DefView",         # desktop icon view
+    "SysListView32",            # desktop icons / Explorer list
+    "#32768",                   # popup menu
+    "NotifyIconOverflowWindow", # system tray overflow
+    "TopLevelWindowForOverflowXamlIsland",
+}
+
+
+def _window_class_at(cx, cy):
+    """Class name of the top-level window under the point, or ''."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.WindowFromPoint(wintypes.POINT(cx, cy))
+        if not hwnd:
+            return ""
+        root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(root or hwnd, buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _is_text_cursor():
+    """True when the pointer is the I-beam shown over selectable text."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CURSORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hCursor", wintypes.HANDLE),
+                ("ptScreenPos", wintypes.POINT),
+            ]
+
+        user32 = ctypes.windll.user32
+        info = CURSORINFO()
+        info.cbSize = ctypes.sizeof(CURSORINFO)
+        if not user32.GetCursorInfo(ctypes.byref(info)):
+            return False
+        ibeam = user32.LoadCursorW(None, 32513)  # IDC_IBEAM
+        return bool(info.hCursor) and info.hCursor == ibeam
+    except Exception:
+        return False
+
+
 _press_pos = None
 _press_time = 0.0
 _last_click = (0.0, 0, 0)
@@ -528,13 +584,20 @@ def _on_global_click(cx, cy, button, pressed):
     dy = cy - _press_pos[1]
     duration = time.time() - _press_time
     _press_pos = None
+    if _window_class_at(cx, cy) in _SHELL_CLASSES:
+        return  # taskbar / desktop / menus: no text selection there
     if (dx * dx + dy * dy) ** 0.5 >= 15 and 0.12 <= duration <= 10:
         _ui_queue.put(("icon", cx, cy))  # drag selection
         return
     now = time.time()
     last_time, last_x, last_y = _last_click
     _last_click = (now, cx, cy)
-    if now - last_time < 0.45 and abs(cx - last_x) < 8 and abs(cy - last_y) < 8:
+    if (
+        now - last_time < 0.45
+        and abs(cx - last_x) < 8
+        and abs(cy - last_y) < 8
+        and _is_text_cursor()
+    ):
         _ui_queue.put(("icon", cx, cy))  # double-click word selection
 
 
