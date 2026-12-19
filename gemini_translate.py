@@ -559,6 +559,50 @@ def _is_text_cursor():
         return False
 
 
+_TEXT_APPS = {
+    # Editors whose text cursor is not the standard I-beam handle.
+    "notepad++.exe",
+    "code.exe",
+    "sublime_text.exe",
+    "notepad.exe",
+    "wordpad.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+}
+
+
+def _foreground_process_name():
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            ):
+                return os.path.basename(buf.value).lower()
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
 _press_pos = None
 _press_time = 0.0
 _last_click = (0.0, 0, 0)
@@ -596,7 +640,7 @@ def _on_global_click(cx, cy, button, pressed):
         now - last_time < 0.45
         and abs(cx - last_x) < 8
         and abs(cy - last_y) < 8
-        and _is_text_cursor()
+        and (_is_text_cursor() or _foreground_process_name() in _TEXT_APPS)
     ):
         _ui_queue.put(("icon", cx, cy))  # double-click word selection
 
