@@ -628,7 +628,8 @@ def _on_global_click(cx, cy, button, pressed):
     dy = cy - _press_pos[1]
     duration = time.time() - _press_time
     _press_pos = None
-    if _window_class_at(cx, cy) in _SHELL_CLASSES:
+    window_class = _window_class_at(cx, cy)
+    if window_class in _SHELL_CLASSES:
         return  # taskbar / desktop / menus: no text selection there
     if (dx * dx + dy * dy) ** 0.5 >= 15 and 0.12 <= duration <= 10:
         _ui_queue.put(("icon", cx, cy))  # drag selection
@@ -640,9 +641,11 @@ def _on_global_click(cx, cy, button, pressed):
         now - last_time < 0.45
         and abs(cx - last_x) < 8
         and abs(cy - last_y) < 8
-        and (_is_text_cursor() or _foreground_process_name() in _TEXT_APPS)
     ):
-        _ui_queue.put(("icon", cx, cy))  # double-click word selection
+        text_cursor = _is_text_cursor()
+        proc = _foreground_process_name()
+        if text_cursor or proc in _TEXT_APPS:
+            _ui_queue.put(("icon", cx, cy))  # double-click word selection
 
 
 
