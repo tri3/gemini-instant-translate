@@ -5,7 +5,7 @@ Select text, press Ctrl+C twice quickly: the clipboard text is sent to
 Gemini and the translation appears in a small topmost popup.
 Japanese -> English, anything else -> Japanese.
 
-Ctrl+Shift+O starts PCOT-style OCR translation: drag a rectangle over
+Ctrl+Alt+O starts PCOT-style OCR translation: drag a rectangle over
 text that cannot be copied (e.g. game screens); the captured region is
 sent to Gemini, which reads and translates it.
 """
@@ -1232,9 +1232,10 @@ def on_press(key):
     if _shift_down and ((char and char.lower() in ("q", "\x11")) or vk == 0x51):  # VK_Q
         _stop.set()
         return False
-    # PCOT-style OCR: Ctrl+Shift+O opens the region picker.
-    # (PCOT defaults use F/0-9/I/Z/P/S/C/G, so O does not collide.)
-    if _shift_down and ((char and char.lower() in ("o", "\x0f")) or vk == 0x4F):  # VK_O
+    # PCOT-style OCR: Ctrl+Alt+O opens the region picker.
+    # (PCOT defaults are Ctrl+Shift+..., Firefox uses Ctrl+Shift+O for
+    # the Library, so Ctrl+Alt+O avoids both.)
+    if _alt_down and ((char and char.lower() in ("o", "\x0f")) or vk == 0x4F):  # VK_O
         if not _is_excluded():
             _ui_queue.put(("ocr_overlay",))
         return
@@ -1309,7 +1310,7 @@ def _hotkey_thread():
     WM_CLIPBOARDUPDATE = 0x031D
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
     hotkeys = {
-        1: (MOD_CONTROL | MOD_SHIFT, 0x4F),   # Ctrl+Shift+O: OCR
+        1: (MOD_CONTROL | MOD_ALT, 0x4F),     # Ctrl+Alt+O: OCR
         2: (MOD_CONTROL | MOD_SHIFT, 0xBC),   # Ctrl+Shift+,: settings
         3: (MOD_CONTROL | MOD_SHIFT, 0x51),   # Ctrl+Shift+Q: quit
         4: (MOD_CONTROL | MOD_ALT, 0x43),     # Ctrl+Alt+C: translate clipboard
@@ -1410,7 +1411,7 @@ if __name__ == "__main__":
     except Exception:
         pass
     usage = "Ctrl+Cでコピー後、Ctrl+Alt+Cを1回" if HOTKEY == "ctrl-alt-c" else "Ctrl+Cを2回"
-    print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Shift+O、設定（除外アプリ）は Ctrl+Shift+, です。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
+    print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Alt+O、設定（除外アプリ）は Ctrl+Shift+, です。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
     root = tk.Tk()
     root.withdraw()  # hidden root; popups are Toplevels of this
     root.after(50, _ui_poll, root)
