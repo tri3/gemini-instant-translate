@@ -258,16 +258,30 @@ def _dark_title_bar(root):
 
 
 def _clamp_to_virtual_screen(win, px, py, width, height, dx=12, dy=12):
-    """Place a window near the pointer, clamped to the whole virtual
-    desktop so it also works on secondary monitors."""
+    """Place a window near the pointer, clamped to the work area of the
+    monitor under the pointer so it never hides under the taskbar."""
     try:
         import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+            ]
 
         user32 = ctypes.windll.user32
-        vx = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
-        vy = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
-        vw = user32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
-        vh = user32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+        user32.MonitorFromPoint.restype = wintypes.HANDLE
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        monitor = user32.MonitorFromPoint(
+            wintypes.POINT(int(px), int(py)), 2)  # MONITOR_DEFAULTTONEAREST
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            raise OSError("GetMonitorInfoW failed")
+        work = info.rcWork
+        vx, vy = work.left, work.top
+        vw, vh = work.right - work.left, work.bottom - work.top
     except Exception:
         vx, vy = 0, 0
         vw, vh = win.winfo_screenwidth(), win.winfo_screenheight()
@@ -292,9 +306,13 @@ def _fit_popup():
         height = max(300, _popup.winfo_reqheight())  # base shape; only grows
         try:
             import ctypes
+            from ctypes import wintypes
 
-            vh = ctypes.windll.user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-            height = min(height, max(300, vh - 8))
+            work = wintypes.RECT()
+            # SPI_GETWORKAREA: primary monitor area excluding the taskbar
+            if ctypes.windll.user32.SystemParametersInfoW(
+                    0x0030, 0, ctypes.byref(work), 0):
+                height = min(height, max(300, work.bottom - work.top - 8))
         except Exception:
             pass
         x = _popup.winfo_rootx()
