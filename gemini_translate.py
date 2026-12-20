@@ -643,7 +643,28 @@ def _create_popup(root, original):
         _esc_listener = keyboard.Listener(on_press=on_esc)
         _esc_listener.start()
     # In hook-free mode the popup closes via FocusOut / Esc binding /
-    # close button only; no global input is observed.
+    # close button only; no global input is observed. Tk focus alone does
+    # not notice other apps taking the foreground, so poll that instead.
+    if NO_HOOKS:
+        def watch_foreground():
+            if _closed.is_set() or _popup is not win:
+                return
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                foreground = user32.GetForegroundWindow()
+                own = {win.winfo_id(),
+                       user32.GetParent(win.winfo_id())}
+                if foreground and foreground not in own and \
+                        time.time() - _opened_at > 1.0:
+                    _close_popup()
+                    return
+            except Exception:
+                pass
+            win.after(300, watch_foreground)
+
+        win.after(300, watch_foreground)
 
     try:
         win.lift()
