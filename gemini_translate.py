@@ -218,6 +218,24 @@ def capture_region_png(x, y, width, height):
 
 
 
+def _hide_from_taskbar(win):
+    """Tool-window style: no taskbar button (resident, but invisible)."""
+    try:
+        import ctypes
+
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        style = ctypes.windll.user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        ctypes.windll.user32.SetWindowLongPtrW(
+            hwnd, GWL_EXSTYLE,
+            (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
+    except Exception:
+        pass
+
+
 def _dark_title_bar(root):
     """Ask Windows to draw the title bar dark (best effort)."""
     try:
@@ -413,6 +431,7 @@ def _create_ocr_overlay(root):
     win.attributes("-alpha", 0.25)
     win.configure(bg="#000000", cursor="crosshair")
     win.geometry(f"{vw}x{vh}{vx:+d}{vy:+d}")
+    _hide_from_taskbar(win)
     canvas = tk.Canvas(win, bg="#000000", highlightthickness=0, cursor="crosshair")
     canvas.pack(fill="both", expand=True)
     state = {"x0": None, "y0": None, "rect": None}
@@ -486,6 +505,7 @@ def _create_popup(root, original):
     x, y = _clamp_to_virtual_screen(win, px, py, width, height)
     win.geometry(f"{width}x{height}{x:+d}{y:+d}")
     _dark_title_bar(win)
+    _hide_from_taskbar(win)
     _bounds[:] = [x, y, x + width, y + height]
 
     text_box = tk.Text(
@@ -941,6 +961,7 @@ def _create_settings_window(root):
     win.configure(bg=BG)
     win.geometry("520x560")
     _dark_title_bar(win)
+    _hide_from_taskbar(win)
     font = ("Yu Gothic UI", 10)
     button_style = dict(
         bg=BUTTON_BG, fg=FG, activebackground=BUTTON_ACTIVE,
