@@ -4,11 +4,17 @@
 Select text, press Ctrl+C twice quickly: the clipboard text is sent to
 Gemini and the translation appears in a small topmost popup.
 Japanese -> English, anything else -> Japanese.
+
+Ctrl+Shift+O starts PCOT-style OCR translation: drag a rectangle over
+text that cannot be copied (e.g. game screens); the captured region is
+sent to Gemini, which reads and translates it.
 """
+import base64
 import json
 import os
 import queue
 import socket
+import struct
 import sys
 import threading
 import traceback
@@ -16,6 +22,7 @@ import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+import zlib
 
 from pynput import keyboard, mouse
 import pyperclip
@@ -99,6 +106,114 @@ def translate(text):
     if not text:
         raise RuntimeError("翻訳結果が空でした。")
     return text
+
+
+def _gemini_text(parts):
+    body = json.dumps({"contents": [{"parts": parts}]}).encode()
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": API_KEY},
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = json.load(r)
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason", "")
+        raise RuntimeError(f"結果が返りませんでした。{reason}".strip())
+    out = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(part.get("text", "") for part in out).strip()
+    if not text:
+        raise RuntimeError("結果が空でした。")
+    return text
+
+
+def translate_image(png_bytes):
+    """OCR + translate a captured screen region (PCOT-style)."""
+    prompt = (
+        "Read all text in this image exactly as written, then translate it "
+        "into Japanese if it is not Japanese, otherwise into English. "
+        "Keep line breaks. Output in this exact format:\n"
+        "【原文】\n<the text as read>\n\n【訳文】\n<the translation>\n"
+        "If there is no readable text, output only: 文字が読み取れませんでした。"
+    )
+    return _gemini_text([
+        {"text": prompt},
+        {"inline_data": {
+            "mime_type": "image/png",
+            "data": base64.b64encode(png_bytes).decode(),
+        }},
+    ])
+
+
+def _encode_png(width, height, bgra):
+    """Encode 32bpp BGRA pixels (top-down) as PNG bytes, no dependencies."""
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)  # filter: none
+        row = bgra[y * stride:(y + 1) * stride]
+        rgb = bytearray(width * 3)
+        rgb[0::3] = row[2::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[0::4]
+        raw += rgb
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+def capture_region_png(x, y, width, height):
+    """Capture a screen rectangle via GDI BitBlt; returns PNG bytes."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    screen_dc = user32.GetDC(None)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        SRCCOPY = 0x00CC0020
+        CAPTUREBLT = 0x40000000  # include layered windows
+        if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
+                            screen_dc, x, y, SRCCOPY | CAPTUREBLT):
+            raise RuntimeError("画面の取り込みに失敗しました。")
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # top-down
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0  # BI_RGB
+        buf = ctypes.create_string_buffer(width * height * 4)
+        if not gdi32.GetDIBits(mem_dc, bitmap, 0, height, buf,
+                               ctypes.byref(header), 0):
+            raise RuntimeError("画面の取り込みに失敗しました。")
+        return _encode_png(width, height, buf.raw)
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, screen_dc)
 
 
 
@@ -238,6 +353,122 @@ def _start_translation(original):
         _ui_queue.put(("result", generation, result))
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+def _start_ocr_translation(png_bytes):
+    global _generation
+    _generation += 1
+    generation = _generation
+    if _text_box is not None:
+        _text_box.delete("1.0", "end")
+        _text_box.insert("1.0", "読み取り・翻訳中…")
+        _fit_popup()
+
+    def worker():
+        try:
+            result = translate_image(png_bytes)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                payload = json.loads(e.read().decode("utf-8", "replace"))
+                error = payload.get("error", {})
+                detail = error.get("message") or error.get("status") or ""
+            except Exception:
+                pass
+            result = f"OCR翻訳に失敗しました（HTTP {e.code}、モデル: {MODEL}）。"
+            if detail:
+                result += f"\n{detail}"
+            result += "\n無料枠の制限、APIキー、モデル名を確認してください。"
+        except Exception as e:
+            result = f"OCR翻訳に失敗しました。\n{e}"
+        _ui_queue.put(("result", generation, result))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+_overlay = None
+
+
+def _create_ocr_overlay(root):
+    """PCOT-style region picker: drag a rectangle, Esc/right-click cancels."""
+    global _overlay
+    if _overlay is not None:
+        return
+    _hide_icon()
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        vx = user32.GetSystemMetrics(76)
+        vy = user32.GetSystemMetrics(77)
+        vw = user32.GetSystemMetrics(78)
+        vh = user32.GetSystemMetrics(79)
+    except Exception:
+        vx, vy = 0, 0
+        vw, vh = root.winfo_screenwidth(), root.winfo_screenheight()
+    win = tk.Toplevel(root)
+    _overlay = win
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.attributes("-alpha", 0.25)
+    win.configure(bg="#000000", cursor="crosshair")
+    win.geometry(f"{vw}x{vh}{vx:+d}{vy:+d}")
+    canvas = tk.Canvas(win, bg="#000000", highlightthickness=0, cursor="crosshair")
+    canvas.pack(fill="both", expand=True)
+    state = {"x0": None, "y0": None, "rect": None}
+
+    def close():
+        global _overlay
+        _overlay = None
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
+    def on_press(event):
+        state["x0"], state["y0"] = event.x, event.y
+        if state["rect"] is not None:
+            canvas.delete(state["rect"])
+        state["rect"] = canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline=ACCENT, width=2)
+
+    def on_drag(event):
+        if state["rect"] is not None:
+            canvas.coords(state["rect"], state["x0"], state["y0"],
+                          event.x, event.y)
+
+    def on_release(event):
+        if state["x0"] is None:
+            close()
+            return
+        x0, x1 = sorted((state["x0"], event.x))
+        y0, y1 = sorted((state["y0"], event.y))
+        close()
+        if x1 - x0 < 10 or y1 - y0 < 10:
+            return  # too small: treat as cancel
+
+        def capture():
+            try:
+                png = capture_region_png(vx + x0, vy + y0, x1 - x0, y1 - y0)
+            except Exception as e:
+                _log_crash(type(e), e, e.__traceback__)
+                png = None
+            if png:
+                _ui_queue.put(("ocr", png))
+
+        # Let the overlay disappear before capturing.
+        root.after(120, capture)
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    canvas.bind("<ButtonPress-3>", lambda _e: close())
+    win.bind("<Escape>", lambda _e: close())
+    try:
+        win.lift()
+        win.focus_force()
+    except tk.TclError:
+        pass
 
 
 def _create_popup(root, original):
@@ -669,6 +900,14 @@ def _ui_poll(root):
                 _create_icon(root, message[1], message[2])
             elif message[0] == "icon_hide":
                 _hide_icon()
+            elif message[0] == "ocr_overlay":
+                _create_ocr_overlay(root)
+            elif message[0] == "ocr":
+                if _popup is None:
+                    _create_popup(root, None)
+                else:
+                    _closed.clear()
+                _start_ocr_translation(message[1])
             elif message[0] == "result":
                 _, generation, result = message
                 if generation == _generation and _text_box is not None:
@@ -732,6 +971,10 @@ def on_press(key):
     if _shift_down and ((char and char.lower() in ("q", "\x11")) or vk == 0x51):  # VK_Q
         _stop.set()
         return False
+    # PCOT-style OCR: Ctrl+Shift+O opens the region picker.
+    if _shift_down and ((char and char.lower() in ("o", "\x0f")) or vk == 0x4F):  # VK_O
+        _ui_queue.put(("ocr_overlay",))
+        return
     # DeepL also uses Ctrl+C+C. Set GEMINI_TRANSLATE_HOTKEY=ctrl-alt-c
     # to trigger with Ctrl+Alt+C and keep both apps enabled.
     if HOTKEY == "ctrl-alt-c" and not _alt_down:
@@ -787,8 +1030,15 @@ if __name__ == "__main__":
         raise SystemExit("Gemini即訳は既に起動しています。")
     if not API_KEY:
         raise SystemExit("GEMINI_API_KEY環境変数か、同じフォルダのapi_key.txtにAPIキーを設定してください。")
+    try:
+        import ctypes
+
+        # Physical pixels, so OCR capture coordinates match the overlay.
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor aware
+    except Exception:
+        pass
     usage = "Ctrl+Cでコピー後、Ctrl+Alt+Cを1回" if HOTKEY == "ctrl-alt-c" else "Ctrl+Cを2回"
-    print(f"Gemini即訳: テキストを選択して {usage} 押してください。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
+    print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Shift+O。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
     listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.start()
     selection_listener = None
