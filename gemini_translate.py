@@ -834,6 +834,227 @@ def _foreground_process_name():
         return ""
 
 
+# --- Excluded apps (settings GUI: Ctrl+Shift+,) ---------------------------
+# While an excluded app is in front (or running at all, if so configured),
+# translation triggers do nothing. Exit and settings hotkeys always work.
+
+_SETTINGS_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "settings.json")
+
+
+def _load_settings():
+    try:
+        with open(_SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return {
+            "excluded_processes": sorted({
+                str(p).strip().lower()
+                for p in data.get("excluded_processes", []) if str(p).strip()
+            }),
+            "exclude_while_running": bool(data.get("exclude_while_running")),
+        }
+    except Exception:
+        return {"excluded_processes": [], "exclude_while_running": False}
+
+
+_settings = _load_settings()
+
+
+def _save_settings():
+    with open(_SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(_settings, f, ensure_ascii=False, indent=2)
+
+
+def _running_process_names():
+    """Unique lowercase exe names of running processes (Toolhelp snapshot)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snapshot == -1:
+            return []
+        names = set()
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                while True:
+                    if entry.szExeFile:
+                        names.add(entry.szExeFile.lower())
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return sorted(names)
+    except Exception:
+        return []
+
+
+_running_cache = (0.0, [])
+
+
+def _is_excluded():
+    global _running_cache
+    excluded = _settings["excluded_processes"]
+    if not excluded:
+        return False
+    if _foreground_process_name() in excluded:
+        return True
+    if _settings["exclude_while_running"]:
+        now = time.time()
+        if now - _running_cache[0] > 2.0:
+            _running_cache = (now, _running_process_names())
+        return bool(set(excluded) & set(_running_cache[1]))
+    return False
+
+
+_settings_win = None
+
+
+def _create_settings_window(root):
+    """Dark settings GUI: pick apps where translation triggers stay off."""
+    global _settings_win
+    if _settings_win is not None:
+        try:
+            _settings_win.lift()
+            _settings_win.focus_force()
+            return
+        except tk.TclError:
+            _settings_win = None
+    win = tk.Toplevel(root)
+    _settings_win = win
+    win.title("Gemini即訳 設定")
+    win.attributes("-topmost", True)
+    win.configure(bg=BG)
+    win.geometry("520x560")
+    _dark_title_bar(win)
+    font = ("Yu Gothic UI", 10)
+    button_style = dict(
+        bg=BUTTON_BG, fg=FG, activebackground=BUTTON_ACTIVE,
+        activeforeground=FG, relief="flat", borderwidth=0,
+        padx=10, pady=4, font=font, cursor="hand2")
+
+    tk.Label(win, text="このアプリが前面のときは翻訳を動かさない",
+             bg=BG, fg=FG, font=("Yu Gothic UI", 11, "bold")).pack(
+        anchor="w", padx=12, pady=(12, 4))
+    tk.Label(win, text="ゲームやアプリを選んで「除外に追加」。Ctrl+C+C・G翻訳ボタン・OCRが止まります。",
+             bg=BG, fg=MUTED, font=font, wraplength=490,
+             justify="left").pack(anchor="w", padx=12)
+
+    list_frame = tk.Frame(win, bg=BG)
+    list_frame.pack(fill="both", expand=True, padx=12, pady=8)
+    running_box = tk.Listbox(
+        list_frame, bg=PANEL, fg=FG, selectbackground="#264f78",
+        relief="flat", font=font, exportselection=False)
+    excluded_box = tk.Listbox(
+        list_frame, bg=PANEL, fg=FG, selectbackground="#264f78",
+        relief="flat", font=font, exportselection=False)
+    tk.Label(list_frame, text="起動中のアプリ", bg=BG, fg=MUTED,
+             font=font).grid(row=0, column=0, sticky="w")
+    tk.Label(list_frame, text="除外リスト", bg=BG, fg=MUTED,
+             font=font).grid(row=0, column=1, sticky="w")
+    running_box.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
+    excluded_box.grid(row=1, column=1, sticky="nsew")
+    list_frame.columnconfigure(0, weight=1)
+    list_frame.columnconfigure(1, weight=1)
+    list_frame.rowconfigure(1, weight=1)
+
+    def refresh():
+        running_box.delete(0, "end")
+        for name in _running_process_names():
+            if name not in _settings["excluded_processes"]:
+                running_box.insert("end", name)
+        excluded_box.delete(0, "end")
+        for name in _settings["excluded_processes"]:
+            excluded_box.insert("end", name)
+
+    def add_selected():
+        selection = running_box.curselection()
+        if not selection:
+            return
+        name = running_box.get(selection[0])
+        if name not in _settings["excluded_processes"]:
+            _settings["excluded_processes"].append(name)
+            _settings["excluded_processes"].sort()
+            _save_settings()
+        refresh()
+
+    def remove_selected():
+        selection = excluded_box.curselection()
+        if not selection:
+            return
+        name = excluded_box.get(selection[0])
+        _settings["excluded_processes"].remove(name)
+        _save_settings()
+        refresh()
+
+    manual = tk.Entry(win, bg=PANEL, fg=FG, insertbackground=FG,
+                      relief="flat", font=font)
+    manual.pack(fill="x", padx=12)
+    manual.insert(0, "手入力（例: game.exe）")
+
+    def add_manual():
+        name = manual.get().strip().lower()
+        if name and name.endswith(".exe") and \
+                name not in _settings["excluded_processes"]:
+            _settings["excluded_processes"].append(name)
+            _settings["excluded_processes"].sort()
+            _save_settings()
+            refresh()
+
+    running_var = tk.BooleanVar(value=_settings["exclude_while_running"])
+
+    def toggle_running():
+        _settings["exclude_while_running"] = bool(running_var.get())
+        _save_settings()
+
+    tk.Checkbutton(
+        win, text="前面でなくても、起動している間ずっと止める",
+        variable=running_var, command=toggle_running, bg=BG, fg=FG,
+        selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+        font=font).pack(anchor="w", padx=12, pady=(8, 0))
+
+    buttons = tk.Frame(win, bg=BG)
+    buttons.pack(fill="x", padx=12, pady=12)
+    tk.Button(buttons, text="除外に追加", command=add_selected,
+              **button_style).pack(side="left")
+    tk.Button(buttons, text="手入力を追加", command=add_manual,
+              **button_style).pack(side="left", padx=6)
+    tk.Button(buttons, text="除外から外す", command=remove_selected,
+              **button_style).pack(side="left")
+    tk.Button(buttons, text="再読み込み", command=refresh,
+              **button_style).pack(side="left", padx=6)
+    tk.Button(buttons, text="閉じる", command=win.destroy,
+              **button_style).pack(side="right")
+
+    def on_destroy(_event):
+        global _settings_win
+        if _event.widget is win:
+            _settings_win = None
+
+    win.bind("<Destroy>", on_destroy)
+    win.bind("<Escape>", lambda _e: win.destroy())
+    refresh()
+    try:
+        win.lift()
+        win.focus_force()
+    except tk.TclError:
+        pass
+
+
 _press_pos = None
 _press_time = 0.0
 _last_click = (0.0, 0, 0)
@@ -853,6 +1074,9 @@ def _on_global_click(cx, cy, button, pressed):
             _ui_queue.put(("icon_hide",))
         return
     if _press_pos is None or _popup is not None:
+        _press_pos = None
+        return
+    if _is_excluded():
         _press_pos = None
         return
     dx = cx - _press_pos[0]
@@ -902,6 +1126,8 @@ def _ui_poll(root):
                 _hide_icon()
             elif message[0] == "ocr_overlay":
                 _create_ocr_overlay(root)
+            elif message[0] == "settings":
+                _create_settings_window(root)
             elif message[0] == "ocr":
                 if _popup is None:
                     _create_popup(root, None)
@@ -972,8 +1198,16 @@ def on_press(key):
         _stop.set()
         return False
     # PCOT-style OCR: Ctrl+Shift+O opens the region picker.
+    # (PCOT defaults use F/0-9/I/Z/P/S/C/G, so O does not collide.)
     if _shift_down and ((char and char.lower() in ("o", "\x0f")) or vk == 0x4F):  # VK_O
-        _ui_queue.put(("ocr_overlay",))
+        if not _is_excluded():
+            _ui_queue.put(("ocr_overlay",))
+        return
+    # Settings GUI: Ctrl+Shift+, (always available, even in excluded apps).
+    if _shift_down and vk == 0xBC:  # VK_OEM_COMMA
+        _ui_queue.put(("settings",))
+        return
+    if _is_excluded():
         return
     # DeepL also uses Ctrl+C+C. Set GEMINI_TRANSLATE_HOTKEY=ctrl-alt-c
     # to trigger with Ctrl+Alt+C and keep both apps enabled.
@@ -1038,7 +1272,7 @@ if __name__ == "__main__":
     except Exception:
         pass
     usage = "Ctrl+Cでコピー後、Ctrl+Alt+Cを1回" if HOTKEY == "ctrl-alt-c" else "Ctrl+Cを2回"
-    print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Shift+O。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
+    print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Shift+O、設定（除外アプリ）は Ctrl+Shift+, です。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
     listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     listener.start()
     selection_listener = None
