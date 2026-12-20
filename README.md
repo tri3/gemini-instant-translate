@@ -22,6 +22,7 @@ DeepLと同じ挙動：テキストを選択して Ctrl+C を2回押すと、Gem
 - ネットワーク送信先はGoogle Gemini API（`generativelanguage.googleapis.com`）のみで、送るのは選択テキストと、OCR時に囲んだ範囲の画像だけです
 - `api_key.txt` と `settings.json` はローカルにだけ置き、リポジトリには含めません
 - 全キー監視・画面キャプチャという性質上、セキュリティソフトに誤検知される場合があります。その場合はベンダーへ誤検知報告を出してください
+- 環境変数 `GEMINI_TRANSLATE_NO_HOOKS=1` でフックなしモードになります。全キー・マウス入力の見張りをやめ、Windows公式のホットキー登録（OCR・設定・終了・Ctrl+Alt+C）と、クリップボード更新の通知によるCtrl+C+C検出（コピー2回）だけを使います。ドラッグ選択の「G翻訳」ボタンはこのモードでは出ません
 
 ## 注意
 - 既定モデルは `gemini-3.5-flash-lite` です。旧 `gemini-2.5-flash` は新規プロジェクトではHTTP 404になる場合があります。別モデルを使う場合は環境変数 `GEMINI_MODEL` で指定してください。

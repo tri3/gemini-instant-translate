@@ -60,6 +60,10 @@ MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DOUBLE_PRESS_SECONDS = 0.6
 HOTKEY = os.environ.get("GEMINI_TRANSLATE_HOTKEY", "ctrl-c").lower()
 SELECTION_ICON = os.environ.get("GEMINI_TRANSLATE_SELECTION_ICON", "1") != "0"
+# Hook-free mode: no global keyboard/mouse hooks at all. Hotkeys come from
+# RegisterHotKey and Ctrl+C+C is detected via clipboard-update messages,
+# so the process never observes other input (much less keylogger-like).
+NO_HOOKS = os.environ.get("GEMINI_TRANSLATE_NO_HOOKS", "0") == "1"
 
 
 def _log_crash(exc_type, exc, tb):
@@ -82,6 +86,7 @@ _alt_down = False
 _shift_down = False
 _last_ctrl_c = 0.0
 _stop = threading.Event()
+_suppress_clipboard_until = 0.0  # ignore clipboard updates we caused
 
 
 def translate(text):
@@ -325,6 +330,20 @@ def request_popup(text):
     _ui_queue.put(("show", text))
 
 
+def _popup_from_clipboard(delay=0.0):
+    def worker():
+        if delay:
+            time.sleep(delay)
+        try:
+            text = pyperclip.paste().strip()
+        except Exception:
+            text = ""
+        if text:
+            request_popup(text)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def _close_popup():
     global _popup, _text_box, _mouse_listener, _esc_listener
     for listener in (_mouse_listener, _esc_listener):
@@ -530,9 +549,11 @@ def _create_popup(root, original):
     copy_button = None
 
     def copy_result():
+        global _suppress_clipboard_until
         text = text_box.get("1.0", "end").strip()
         if not text or text == "翻訳中…":
             return
+        _suppress_clipboard_until = time.time() + 1.0
         pyperclip.copy(text)
         if copy_button is not None:
             copy_button.configure(text="コピーしました")
@@ -593,15 +614,18 @@ def _create_popup(root, original):
         if not (_bounds[0] - 4 <= cx <= _bounds[2] + 4 and _bounds[1] - 40 <= cy <= _bounds[3] + 4):
             _closed.set()
 
-    _mouse_listener = mouse.Listener(on_click=on_click)
-    _mouse_listener.start()
+    if not NO_HOOKS:
+        _mouse_listener = mouse.Listener(on_click=on_click)
+        _mouse_listener.start()
 
-    def on_esc(key):
-        if key == keyboard.Key.esc:
-            _closed.set()
+        def on_esc(key):
+            if key == keyboard.Key.esc:
+                _closed.set()
 
-    _esc_listener = keyboard.Listener(on_press=on_esc)
-    _esc_listener.start()
+        _esc_listener = keyboard.Listener(on_press=on_esc)
+        _esc_listener.start()
+    # In hook-free mode the popup closes via FocusOut / Esc binding /
+    # close button only; no global input is observed.
 
     try:
         win.lift()
@@ -1270,6 +1294,109 @@ def _acquire_single_instance():
     return True
 
 
+def _hotkey_thread():
+    """Hook-free triggers via RegisterHotKey + clipboard-update messages.
+
+    The OS only notifies us about our own hotkeys and clipboard changes;
+    no other keyboard or mouse input is observed.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    WM_HOTKEY = 0x0312
+    WM_CLIPBOARDUPDATE = 0x031D
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
+    hotkeys = {
+        1: (MOD_CONTROL | MOD_SHIFT, 0x4F),   # Ctrl+Shift+O: OCR
+        2: (MOD_CONTROL | MOD_SHIFT, 0xBC),   # Ctrl+Shift+,: settings
+        3: (MOD_CONTROL | MOD_SHIFT, 0x51),   # Ctrl+Shift+Q: quit
+        4: (MOD_CONTROL | MOD_ALT, 0x43),     # Ctrl+Alt+C: translate clipboard
+    }
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_longlong, wintypes.HWND, wintypes.UINT,
+        wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    last_copy = [0.0]
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_HOTKEY:
+            action = wparam
+            if action == 1:
+                if not _is_excluded():
+                    _ui_queue.put(("ocr_overlay",))
+            elif action == 2:
+                _ui_queue.put(("settings",))
+            elif action == 3:
+                _stop.set()
+                user32.PostQuitMessage(0)
+            elif action == 4:
+                if not _is_excluded():
+                    _popup_from_clipboard()
+            return 0
+        if msg == WM_CLIPBOARDUPDATE:
+            now = time.time()
+            if now < _suppress_clipboard_until or _is_excluded():
+                last_copy[0] = 0.0
+                return 0
+            # Two copies in quick succession = Ctrl+C+C.
+            if now - last_copy[0] < 0.8:
+                last_copy[0] = 0.0
+                _popup_from_clipboard(delay=0.05)
+            else:
+                last_copy[0] = now
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.DefWindowProcW.restype = ctypes.c_longlong
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    proc = WNDPROC(wnd_proc)
+    cls = WNDCLASSW()
+    cls.lpfnWndProc = proc
+    cls.hInstance = kernel32.GetModuleHandleW(None)
+    cls.lpszClassName = "GeminiTranslateHotkeyWindow"
+    if not user32.RegisterClassW(ctypes.byref(cls)):
+        raise RuntimeError("ホットキー用ウィンドウの登録に失敗しました。")
+    hwnd = user32.CreateWindowExW(
+        0, cls.lpszClassName, "GeminiTranslate", 0,
+        0, 0, 0, 0, None, None, cls.hInstance, None)
+    if not hwnd:
+        raise RuntimeError("ホットキー用ウィンドウの作成に失敗しました。")
+    for hotkey_id, (mods, vk) in hotkeys.items():
+        user32.RegisterHotKey(hwnd, hotkey_id, mods | MOD_NOREPEAT, vk)
+    user32.AddClipboardFormatListener(hwnd)
+    msg = wintypes.MSG()
+    while not _stop.is_set():
+        result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+        if result <= 0:
+            break
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    user32.RemoveClipboardFormatListener(hwnd)
+    for hotkey_id in hotkeys:
+        user32.UnregisterHotKey(hwnd, hotkey_id)
+    user32.DestroyWindow(hwnd)
+
+
 if __name__ == "__main__":
     if not _acquire_single_instance():
         raise SystemExit("Gemini即訳は既に起動しています。")
@@ -1284,21 +1411,37 @@ if __name__ == "__main__":
         pass
     usage = "Ctrl+Cでコピー後、Ctrl+Alt+Cを1回" if HOTKEY == "ctrl-alt-c" else "Ctrl+Cを2回"
     print(f"Gemini即訳: テキストを選択して {usage} 押してください。画面範囲のOCR翻訳は Ctrl+Shift+O、設定（除外アプリ）は Ctrl+Shift+, です。終了は Ctrl+Shift+Q、またはコンソールで Ctrl+C。")
-    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
-    listener.start()
-    selection_listener = None
-    if SELECTION_ICON:
-        selection_listener = mouse.Listener(on_click=_on_global_click)
-        selection_listener.start()
     root = tk.Tk()
     root.withdraw()  # hidden root; popups are Toplevels of this
     root.after(50, _ui_poll, root)
-    try:
-        root.mainloop()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        listener.stop()
-        if selection_listener is not None:
-            selection_listener.stop()
+    if NO_HOOKS:
+        print("フックなしモード: 全入力の見張りは行いません。Ctrl+C+Cはコピー2回で検出します。")
+        threading.Thread(target=_hotkey_thread, daemon=True).start()
+
+        def check_stop():
+            if _stop.is_set():
+                root.destroy()
+            else:
+                root.after(200, check_stop)
+
+        root.after(200, check_stop)
+        try:
+            root.mainloop()
+        except KeyboardInterrupt:
+            pass
+    else:
+        listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        listener.start()
+        selection_listener = None
+        if SELECTION_ICON:
+            selection_listener = mouse.Listener(on_click=_on_global_click)
+            selection_listener.start()
+        try:
+            root.mainloop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            listener.stop()
+            if selection_listener is not None:
+                selection_listener.stop()
     print("Gemini即訳を終了しました。")
