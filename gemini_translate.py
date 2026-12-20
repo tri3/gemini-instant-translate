@@ -334,7 +334,47 @@ def request_popup(text):
     _ui_queue.put(("show", text))
 
 
-def _popup_from_clipboard(delay=0.0):
+_COMMAND_HEADS = {
+    "cd", "dir", "ls", "git", "python", "python3", "py", "pip", "pip3",
+    "npm", "npx", "node", "curl", "wget", "ssh", "scp", "powershell",
+    "pwsh", "cmd", "echo", "cat", "grep", "rg", "find", "chmod", "chown",
+    "sudo", "apt", "apt-get", "brew", "docker", "kubectl", "ffmpeg",
+    "yt-dlp", "winget", "choco", "net", "ipconfig", "ping", "tracert",
+    "nslookup", "tasklist", "taskkill", "schtasks", "reg", "sc",
+    "systemctl", "journalctl", "tail", "head", "less", "more", "vi",
+    "vim", "nano", "code", "explorer", "start", "copy", "move", "del",
+    "rm", "mkdir", "rmdir", "ren", "type", "set", "export", "source",
+    "tar", "unzip", "7z", "make", "cargo", "go", "java", "javac",
+}
+
+
+def _looks_like_url_or_command(text):
+    """True for a lone URL/path/command line, which needs no translation."""
+    t = text.strip()
+    if not t or "\n" in t:
+        return False
+    low = t.lower()
+    if low.startswith(("http://", "https://", "ftp://", "www.")) \
+            and " " not in t:
+        return True
+    if " " not in t and "@" in t and "." in t.split("@")[-1]:
+        return True  # email address
+    if len(t) > 2 and t[1] == ":" and t[2] in "\\/":
+        return True  # Windows path C:\...
+    if t.startswith("\\\\"):
+        return True  # UNC path
+    if t.startswith(("/", "./", "../", "~/")) and " " not in t:
+        return True  # Unix path
+    body = t[2:].lstrip() if t[:2] in ("$ ", "> ") else t
+    head = body.split(None, 1)[0].lower().rstrip(":") if body else ""
+    if head in _COMMAND_HEADS:
+        return True
+    if head.endswith((".exe", ".bat", ".cmd", ".ps1", ".sh")):
+        return True
+    return False
+
+
+def _popup_from_clipboard(delay=0.0, skip_url_or_command=False):
     def worker():
         if delay:
             time.sleep(delay)
@@ -342,6 +382,8 @@ def _popup_from_clipboard(delay=0.0):
             text = pyperclip.paste().strip()
         except Exception:
             text = ""
+        if skip_url_or_command and _looks_like_url_or_command(text):
+            return
         if text:
             request_popup(text)
 
@@ -1042,7 +1084,7 @@ def _hotkey_thread():
             # Two copies in quick succession = Ctrl+C+C.
             if now - last_copy[0] < 0.8:
                 last_copy[0] = 0.0
-                _popup_from_clipboard(delay=0.05)
+                _popup_from_clipboard(delay=0.05, skip_url_or_command=True)
             else:
                 last_copy[0] = now
             return 0
