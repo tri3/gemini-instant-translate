@@ -193,9 +193,8 @@ def capture_region_png(x, y, width, height):
     old = gdi32.SelectObject(mem_dc, bitmap)
     try:
         SRCCOPY = 0x00CC0020
-        CAPTUREBLT = 0x40000000  # include layered windows
         if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
-                            screen_dc, x, y, SRCCOPY | CAPTUREBLT):
+                            screen_dc, x, y, SRCCOPY):
             raise RuntimeError("画面の取り込みに失敗しました。")
         header = BITMAPINFOHEADER()
         header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -653,19 +652,10 @@ def _capture_selection_and_translate():
             pyperclip.copy("")  # sentinel: tells us whether the copy worked
         except Exception:
             pass
-        try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            user32.keybd_event(0x11, 0, 0, 0)        # Ctrl down
-            user32.keybd_event(0x43, 0, 0, 0)        # C down
-            user32.keybd_event(0x43, 0, 2, 0)        # C up
-            user32.keybd_event(0x11, 0, 2, 0)        # Ctrl up
-        except Exception:
-            controller = keyboard.Controller()
-            with controller.pressed(keyboard.Key.ctrl):
-                controller.press("c")
-                controller.release("c")
+        controller = keyboard.Controller()
+        with controller.pressed(keyboard.Key.ctrl):
+            controller.press("c")
+            controller.release("c")
         _last_ctrl_c = 0.0  # synthetic Ctrl+C must not pair with a real one
         # Poll the clipboard instead of a fixed wait: usually ready in
         # a few tens of milliseconds.

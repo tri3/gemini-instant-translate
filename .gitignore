@@ -1,3 +1,4 @@
 api_key.txt
+settings.json
 *.log
 __pycache__/
